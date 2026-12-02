@@ -313,6 +313,8 @@ async function deliverChatParts(job, verifiedJob, jd) {
       ? (part === 'text' ? '页面已触发文字发送，送达待核对' : '页面已选择图片并触发上传，送达待核对')
       : (response.error || '页面没有返回执行结果');
     await changeReceipt(job, (record, at) => {
+      // Revocation is recorded before the page receives a reply; a disconnected page cannot undo it.
+      if (record[part].status === 'skipped') return;
       record[part] = DeliveryReceipts.part(authorized && !response.unattempted ? 'pending' : 'failed', evidence, at);
     });
     if (!response.success || !authorized) return { ...response, success: false, error: evidence };

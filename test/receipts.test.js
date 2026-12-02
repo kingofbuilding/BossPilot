@@ -137,3 +137,25 @@ test('the same contact command cannot authorize repeated clicks in one session',
   await run("checkBeforeAction(job, sender, 42, 'continue')");
   await assert.rejects(run("checkBeforeAction(job, sender, 42, 'continue')"));
 });
+
+test('a lost revoke reply keeps the durable skipped-image receipt', async () => {
+  const { data, run } = fixture({ config: {
+    sendResumeImage: true, resumeImage: 'photo', greetingMode: 'fixed', fixedGreeting: '你好'
+  } });
+  await run("checkBeforeAction(job, sender, 42, 'contact')");
+  run(`
+    sendDeliveryAction = async message => {
+      activeDelivery.action = message.part;
+      const previousGet = getCfg;
+      getCfg = async () => ({ ...(await previousGet()), sendResumeImage: false });
+      await authorizePart(job, sender, 42, message.part);
+      return { success: false, disconnected: true, error: '页面连接中断' };
+    };
+  `);
+  const result = await run('deliverChatParts(job, job, "")');
+  assert.equal(result.success, false);
+  const receipt = data.processed.job123;
+  assert.equal(receipt.image.status, 'skipped');
+  assert.match(receipt.image.evidence, /开关已关闭/);
+  assert.equal(receipt.text.status, 'untouched');
+});
