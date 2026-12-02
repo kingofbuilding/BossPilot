@@ -2,14 +2,9 @@
 let activeDelivery = null;
 
 async function runDeliver(jobIds) {
-  const stored = await chrome.storage.local.get('processed');
-  state.processed = { ...stored.processed, ...state.processed };
+  const processed = await processedJobs();
   const cfg = await getCfg();
-  const sendImage = settings.sendsImage(cfg);
-  const imageToSend = sendImage ? (cfg.resumeImage || '') : '';
-  const fixedMode = cfg.greetingMode === 'fixed';
-  const fixedGreeting = (cfg.fixedGreeting || '').trim();
-  if (sendImage && !imageToSend) throw new Error('已勾选发送简历图片，请先上传图片或取消勾选');
+  if (settings.sendsImage(cfg) && !cfg.resumeImage) throw new Error('已勾选发送简历图片，请先上传图片或取消勾选');
   const invalid = settings.greetingError(cfg);
   if (invalid) throw new Error(invalid[1]);
   const pace = paceProfile(cfg);
@@ -18,8 +13,8 @@ async function runDeliver(jobIds) {
   const mode = JobFilters.screeningMode(cfg);
   const reviewed = new Map(state.screened.filter(job => job.match && job.searchMode === mode)
     .map(job => [job.id, job]));
-  const ids = [...new Set(Array.isArray(jobIds) ? jobIds : [])].filter(id => reviewed.has(id) && !state.processed[id]);
-  const summary = { ok: 0, fail: 0, stayed: 0, unconfirmed: 0 };
+  const ids = [...new Set(Array.isArray(jobIds) ? jobIds : [])].filter(id => reviewed.has(id) && !Object.hasOwn(processed, id));
+  const summary = { fail: 0, stayed: 0, unconfirmed: 0 };
   if (!ids.length) {
     log('没有本版本审核通过且未投过的岗位，请重新收集并审核', 'warn');
     return summary;
@@ -49,7 +44,7 @@ async function runDeliver(jobIds) {
       log('  核对目标岗位的网页沟通入口（扩展 ' + chrome.runtime.getManifest().version + '）...');
       const existingTabs = new Set((await chrome.tabs.query({})).map(candidate => candidate.id));
       const preferContinue = settings.dialogAction(beforeContact) === 'continue' || settings.sendsImage(beforeContact);
-      activeDelivery = { tabId: tab.id, id: job.id, cityCode: job.searchCity, mode: job.searchMode };
+      activeDelivery = { job, tabId: tab.id, id: job.id, cityCode: job.searchCity, mode: job.searchMode };
       const contact = await sendDeliveryAction({ type: 'GO_CHAT', job, constraints: settings.constraints(beforeContact), preferContinue });
       if (contact.blocked || contact.timedOut && await isVerificationTab(tab.id)) {
         summary.fail++;
@@ -59,7 +54,7 @@ async function runDeliver(jobIds) {
       if (!activeDelivery.checked || (!contact.success && !contact.disconnected)) {
         const error = contact.timedOut ? '等待沟通按钮或弹窗响应超时' : (contact.error || '建联未通过复核');
         if (contact.timedOut && activeDelivery.checked) {
-          await markProcessed(job, 'unconfirmed');
+          await changeReceipt(job, record => { record.contact = error; });
           summary.unconfirmed++;
           log('  ' + error + '，请在 BOSS 确认该岗位的沟通结果', 'warn');
           continue;
@@ -68,7 +63,7 @@ async function runDeliver(jobIds) {
       }
       const verifiedJob = activeDelivery.verifiedJob || liveJob;
       if (contact.stayed) {
-        await markProcessed(job, 'stayed');
+        await changeReceipt(job, record => { record.contact = '留在此页，未追发招呼语或图片'; });
         summary.stayed++;
         log('  已选「留在此页」，未发送额外招呼语或简历图片', 'success');
       } else {
@@ -78,31 +73,17 @@ async function runDeliver(jobIds) {
         if (state.aborted) break;
         assertDeliverable(await getCfg(), verifiedJob, job.searchCity, job.searchMode);
         log('  已打开网页聊天，正在核对岗位与公司...');
-        const greeting = fixedMode ? fixedGreeting : (await GreetingDraft.draft(cfg, verifiedJob, jd)).text;
-        if (!greeting) throw new Error('招呼语为空');
-        await waitIfPaused();
-        if (state.aborted) break;
-        log(imageToSend ? '  发简历图片 + 招呼语...' : '  发送招呼语...');
         activeDelivery.tabId = chatTab.id;
-        const response = await sendDeliveryAction({ type: 'SEND_ACTIVE', job: verifiedJob, image: imageToSend, greeting });
-        if (response.blocked || response.timedOut && await isVerificationTab(chatTab.id)) {
+        await changeReceipt(job, record => { record.contact = '已打开网页聊天'; });
+        const result = await deliverChatParts(job, verifiedJob, jd);
+        if (result.blocked || result.timedOut && await isVerificationTab(chatTab.id)) {
           summary.fail++;
-          await stopAtVerification(chatTab.id, response.blocked ? response.error : undefined);
+          await stopAtVerification(chatTab.id, result.error);
           break;
         }
-        if (!response.success) {
-          if ((response.timedOut || response.disconnected) && activeDelivery.checked) {
-            await markProcessed(job, 'unconfirmed');
-            summary.unconfirmed++;
-            log('  招呼语或简历的发送结果待确认，请核对 BOSS 会话', 'warn');
-            continue;
-          }
-          throw new Error(response.timedOut ? '等待聊天页发送回执超时' : (response.error || '发送失败'));
-        }
-        await markProcessed(job, 'sent');
-        summary.ok++;
-        log('  ✓ 投递成功', 'success');
-        if (chatTab.id !== tab.id) await chrome.tabs.remove(chatTab.id).catch(() => {});
+        if (!result.success) throw new Error(result.error || '发送中断，请查看分项回执');
+        summary.unconfirmed++;
+        log('  请打开侧栏回执，逐项核对聊天中的文字和图片', 'warn');
       }
     } catch (error) {
       summary.fail++;
@@ -128,8 +109,8 @@ async function runDeliver(jobIds) {
       }
     }
   }
-  const { ok, fail, stayed, unconfirmed } = summary;
-  log('处理完成：留在此页 ' + stayed + ' 个，发送成功 ' + ok + ' 个，失败 ' + fail + ' 个' +
+  const { fail, stayed, unconfirmed } = summary;
+  log('处理完成：留在此页 ' + stayed + ' 个，中断 ' + fail + ' 个' +
     (unconfirmed ? '，待确认 ' + unconfirmed + ' 个' : ''), unconfirmed || fail ? 'warn' : 'success');
   return summary;
 }
@@ -139,11 +120,17 @@ function reportContactStage(message, sender) {
   if (message.stage === 'contact-clicked') log('  已触发岗位沟通按钮，等待网页响应');
   if (message.stage === 'continue-clicked') log('  已触发继续沟通，等待进入聊天页');
 }
-function sendDeliveryAction(message) {
+async function sendDeliveryAction(message) {
   const expiresAt = Date.now() + pageActionTimeout;
+  activeDelivery.action = message.part || message.type;
   activeDelivery.expiresAt = expiresAt;
   activeDelivery.checked = false;
-  return sendToTab(activeDelivery.tabId, { ...message, expiresAt }, pageActionTimeout);
+  const delivery = activeDelivery;
+  try {
+    return await sendToTab(delivery.tabId, { ...message, expiresAt }, pageActionTimeout);
+  } finally {
+    delivery.expiresAt = null;
+  }
 }
 async function findDeliveryChat(sourceId, existingTabs, contact = {}) {
   let fallbackOpened = false;
@@ -233,28 +220,110 @@ async function inspectReviewedContact(id) {
   log(result.status + '，未点击沟通', 'success');
 }
 
-async function checkBeforeAction(job, sender, expiresAt) {
-  await waitIfPaused();
-  const delivery = activeDelivery;
-  if (state.aborted || !delivery || delivery.tabId !== sender.tab?.id || delivery.id !== job?.id || delivery.expiresAt !== expiresAt) {
-    throw new Error('当前投递已停止或目标未获审核');
-  }
-  const latest = await getCfg();
-  if (state.aborted || activeDelivery !== delivery) throw new Error('当前投递已停止');
-  if (delivery.expiresAt !== expiresAt) throw new Error('当前投递已停止');
+function checkActive(delivery, job, sender, expiresAt) {
+  if (!delivery || state.aborted || activeDelivery !== delivery || delivery.tabId !== sender.tab?.id ||
+    delivery.id !== job?.id || delivery.expiresAt !== expiresAt) throw new Error('当前投递已停止或目标未获审核');
   assertDeliveryTime(expiresAt);
+}
+
+async function checkBeforeAction(job, sender, expiresAt, step) {
+  const delivery = activeDelivery;
+  await waitIfPaused();
+  checkActive(delivery, job, sender, expiresAt);
+  const latest = await getCfg();
+  checkActive(delivery, job, sender, expiresAt);
   assertDeliverable(latest, job, delivery.cityCode, delivery.mode);
+  if (delivery.action === 'GO_CHAT' && step === 'contact') {
+    await changeReceipt(delivery.job, (record, at, previous) => {
+      checkActive(delivery, job, sender, expiresAt);
+      if (previous !== undefined) throw new Error('岗位已有沟通记录，请先核对');
+    });
+    delivery.started = true;
+  } else if (delivery.action === 'GO_CHAT') {
+    if (step !== 'continue' || !delivery.started || delivery.continued) throw new Error('沟通步骤重复或未获授权');
+    delivery.continued = true;
+  } else if (step) throw new Error('沟通步骤已结束');
+  checkActive(delivery, job, sender, expiresAt);
   delivery.verifiedJob = job;
   delivery.checked = true;
+}
+
+function sameGreetingSettings(a, b) {
+  if (a.greetingMode !== b.greetingMode) return false;
+  return a.greetingMode === 'fixed' ? a.fixedGreeting?.trim() === b.fixedGreeting?.trim() :
+    a.resumeText === b.resumeText && a.dsKey === b.dsKey;
+}
+
+async function authorizePart(job, sender, expiresAt, part) {
+  const delivery = activeDelivery;
+  checkActive(delivery, job, sender, expiresAt);
+  if (!['text', 'image'].includes(part) || delivery.action !== part || !delivery.started) throw new Error('发送步骤不匹配');
+  await checkBeforeAction(job, sender, expiresAt);
+  await changeReceipt(delivery.job, (record, at) => {
+    checkActive(delivery, job, sender, expiresAt);
+    if (record[part].status !== 'untouched') throw new Error('该项已有记录，请人工核对');
+    record[part] = DeliveryReceipts.part('pending', '正在请求发送许可，页面执行结果待核对', at);
+  });
+  // Read consent and payload together after persisting the reservation.
+  await waitIfPaused();
+  const latest = await getCfg();
+  checkActive(delivery, job, sender, expiresAt);
+  assertDeliverable(latest, job, delivery.cityCode, delivery.mode);
+  if (part === 'image' && !settings.sendsImage(latest)) {
+    await changeReceipt(delivery.job, (record, at) => {
+      record.image = DeliveryReceipts.part('skipped', '发送前图片开关已关闭', at);
+    });
+    return { ok: true, skipped: true };
+  }
+  if (part === 'image' && !latest.resumeImage) throw new Error('未保存简历图片');
+  if (part === 'text' && !sameGreetingSettings(delivery.draftCfg, latest)) throw new Error('招呼语设置已变化，请人工核对');
+  delivery.authorized = true;
+  return part === 'image' ? { ok: true, image: latest.resumeImage } : { ok: true };
+}
+
+async function deliverChatParts(job, verifiedJob, jd) {
+  for (const part of ['image', 'text']) {
+    await waitIfPaused();
+    if (state.aborted) return { success: false, error: '投递已停止' };
+    const cfg = await getCfg();
+    if (part === 'image' && !settings.sendsImage(cfg)) {
+      await changeReceipt(job, (record, at) => {
+        record.image = DeliveryReceipts.part('skipped', '发送前图片开关已关闭', at);
+      });
+      continue;
+    }
+    activeDelivery.authorized = false;
+    let response;
+    try {
+      let greeting;
+      if (part === 'text') {
+        activeDelivery.draftCfg = cfg;
+        const invalid = settings.greetingError(cfg);
+        if (invalid) throw new Error(invalid[1]);
+        greeting = cfg.greetingMode === 'fixed' ? cfg.fixedGreeting.trim() : (await GreetingDraft.draft(cfg, verifiedJob, jd)).text;
+        if (!greeting?.trim()) throw new Error('招呼语为空');
+      }
+      response = await sendDeliveryAction({ type: 'SEND_CHAT_PART', part, job: verifiedJob, greeting });
+    } catch (error) {
+      response = { success: false, error: error.message };
+    }
+    if (response.skipped && part === 'image') continue;
+    const authorized = activeDelivery.authorized;
+    const evidence = response.success && authorized
+      ? (part === 'text' ? '页面已触发文字发送，送达待核对' : '页面已选择图片并触发上传，送达待核对')
+      : (response.error || '页面没有返回执行结果');
+    await changeReceipt(job, (record, at) => {
+      record[part] = DeliveryReceipts.part(authorized && !response.unattempted ? 'pending' : 'failed', evidence, at);
+    });
+    if (!response.success || !authorized) return { ...response, success: false, error: evidence };
+    if (part === 'image') await sleep(2500);
+  }
+  return { success: true };
 }
 function assertDeliverable(cfg, job, cityCode = job.searchCity, mode = job.searchMode) {
   if (!cityCode || resolveCity(cfg).code !== cityCode) throw new Error('当前城市与审核时不同，请重新收集');
   if (JobFilters.screeningMode(cfg) !== mode) throw new Error('筛选模式已变化，请重新收集并审核');
   const rejection = JobFilters.deliveryRejection(cfg, job);
   if (rejection) throw new Error(rejection);
-}
-async function markProcessed(job, outcome) {
-  state.processed[job.id] = outcome;
-  await chrome.storage.local.set({ processed: state.processed });
 }
 

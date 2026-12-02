@@ -110,6 +110,12 @@
         <div id="reviewList"><p class="empty-state">收集并筛选岗位后，在这里审核结果。</p></div>
       </section>
 
+      <section class="card form-group" aria-labelledby="receiptsHeading">
+        <h3 id="receiptsHeading" class="group-title">投递回执</h3>
+        <label for="receiptJob" class="form-label">已处理岗位</label>
+        <select id="receiptJob" class="input" disabled><option>暂无回执</option></select>
+        <button type="button" class="secondary receipt-open" id="openReceipt" disabled>查看与核对回执</button>
+      </section>
       <details class="card log-card" open>
         <summary class="card-heading">
           <span class="summary-title"><svg aria-hidden="true"><use href="#terminal"/></svg>运行日志</span>
@@ -244,6 +250,28 @@
 
   <div class="toast" id="saved" role="status" hidden></div>
 
+  <dialog id="receiptDialog" aria-labelledby="receiptTitle">
+    <form method="dialog">
+      <div class="dialog-heading"><h2 id="receiptTitle">核对投递回执</h2><button class="pill-link">关闭</button></div>
+    </form>
+    <p id="receiptName" class="dialog-job"></p>
+    <p id="receiptContact" class="hint"></p>
+    <div class="field">
+      <label class="form-label" for="textReview">文字核对结果</label>
+      <p class="hint" id="textEvidence"></p>
+      <select class="input" id="textReview" aria-describedby="textEvidence"></select>
+    </div>
+    <div class="field">
+      <label class="form-label" for="imageReview">图片核对结果</label>
+      <p class="hint" id="imageEvidence"></p>
+      <select class="input" id="imageReview" aria-describedby="imageEvidence"></select>
+    </div>
+    <label class="form-label" for="receiptNote">人工备注</label>
+    <textarea id="receiptNote" class="input" maxlength="2000" rows="3"></textarea>
+    <p id="noteTime" class="hint"></p>
+    <p id="receiptFeedback" class="hint" role="status"></p>
+    <button type="button" id="saveReceipt" class="primary">保存核对结果</button>
+  </dialog>
   <dialog id="greetingDialog" aria-labelledby="greetingTitle">
     <form method="dialog">
       <div class="dialog-heading"><h2 id="greetingTitle">招呼语预览</h2><button class="pill-link" value="close">关闭</button></div>
@@ -256,6 +284,7 @@
 </main>
 <script src="job-filters.js"></script>
 <script src="settings.js"></script>
+<script src="receipts.js"></script>
 <script src="sidepanel.js"></script>
 </body>
 </html>

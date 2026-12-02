@@ -1,7 +1,6 @@
 const $ = id => document.getElementById(id);
 const settings = globalThis.JobCopilotSettings;
 const PHASE_LABELS = { idle: '未开始', collecting: '搜索与筛选中', review: '筛选完成，等待审核', delivering: '投递中', done: '已完成' };
-const PROCESSED_LABELS = { sent: '✓ 已投递招呼语', stayed: '✓ 已点击「留在此页」', unconfirmed: '沟通结果待确认，请在 BOSS 核对' };
 const revisions = { phase: 0, review: 0, progress: 0 };
 let configLoaded = false, running = false, pending = false, paused = false, stopping = false, phase = 'idle', toastTimer;
 let latestReview = [], processedJobs = {};
@@ -212,10 +211,11 @@ $('btnStop').addEventListener('click', async () => {
   await sendCommand({ type: 'STOP' });
 });
 $('btnReset').addEventListener('click', async () => {
+  if (!window.confirm('重置会清空审核列表、全部投递回执和人工备注，并允许再次投递。确定清空吗？')) return;
   setPending(true);
   try {
     if (await sendCommand({ type: 'RESET' })) {
-      processedJobs = {};
+      setProcessed({});
       clearReview();
     }
   } finally {
@@ -302,8 +302,10 @@ function renderReview(screened, preserveSelection = false) {
     const original = typeof job.id === 'string' && /^[\w-]+$/.test(job.id)
       ? '<a class="text-button" href="https://www.zhipin.com/job_detail/' + job.id + '.html" target="_blank" rel="noopener noreferrer">打开原岗位</a>' : '';
     const selection = canSend ? (deselected.has(job.id) ? '' : 'checked') : 'disabled';
-    const stateClass = !job.match ? ' skipped skip' : outcome ? (' processed' + (outcome === 'unconfirmed' ? ' unconfirmed' : '')) : '';
-    const reasonText = outcome ? (PROCESSED_LABELS[outcome] || '已处理') : (manualReview || job.reason || '通过已启用的筛选条件');
+    const receipt = outcome && DeliveryReceipts.read(outcome, job);
+    const pendingCheck = receipt && [receipt.text, receipt.image].some(part => (part.review?.status || part.status) === 'pending');
+    const stateClass = !job.match ? ' skipped skip' : outcome ? (' processed' + (pendingCheck ? ' unconfirmed' : '')) : '';
+    const reasonText = outcome ? ('文字 · ' + DeliveryReceipts.label(receipt.text) + '，图片 · ' + DeliveryReceipts.label(receipt.image)) : (manualReview || job.reason || '通过已启用的筛选条件');
     return '<div class="job job-item' + stateClass + '"><input type="checkbox" ' + selection
       + ' data-id="' + esc(job.id) + '" aria-label="选择 ' + esc(job.name) + '"><div class="job-main"><div class="job-title">' + esc(job.name) + '</div>'
       + '<div class="job-salary">' + esc(job.salary || '薪资未获取') + '</div>'
@@ -314,6 +316,63 @@ function renderReview(screened, preserveSelection = false) {
   }).join('') || '<p class="empty-state">暂无岗位，请调整条件后重新筛选。</p>';
   updateSelection();
 }
+let editingReceipt = null;
+let processedRevision = 0;
+function receiptFor(id) {
+  const job = latestReview.find(entry => entry.id === id) || { id };
+  return DeliveryReceipts.read(processedJobs[id], job);
+}
+function setProcessed(entries) {
+  processedJobs = entries;
+  const list = $('receiptJob');
+  const selected = list.value;
+  const records = Object.keys(entries).map(receiptFor)
+    .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  list.replaceChildren();
+  for (const record of records) {
+    const title = [record.name || record.id, record.company].filter(Boolean).join(' · ');
+    list.add(new Option(title + '（文字 ' + DeliveryReceipts.label(record.text) + '，图片 ' + DeliveryReceipts.label(record.image) + '）', record.id));
+  }
+  if (Object.hasOwn(entries, selected)) list.value = selected;
+  if (!records.length) list.add(new Option('暂无回执', ''));
+  list.disabled = $('openReceipt').disabled = !records.length;
+}
+function showReceiptTime(at) { return at ? new Date(at).toLocaleString('zh-CN', { hour12: false }) : '时间未知'; }
+$('openReceipt').addEventListener('click', () => {
+  const record = receiptFor($('receiptJob').value);
+  editingReceipt = { jobId: record.id, revision: record.revision };
+  $('receiptName').textContent = [record.name, record.company, record.id].filter(Boolean).join(' · ');
+  $('receiptContact').textContent = record.contact;
+  for (const kind of ['text', 'image']) {
+    const part = record[kind];
+    $(kind + 'Evidence').textContent = DeliveryReceipts.labels[part.status] + ' · ' + part.evidence + ' · ' + showReceiptTime(part.at) +
+      (part.review ? '。人工核对：' + DeliveryReceipts.label(part) + ' · ' + showReceiptTime(part.review.at) : '');
+    const select = $(kind + 'Review');
+    select.replaceChildren(...DeliveryReceipts.reviews.map(value => new Option(value ? DeliveryReceipts.labels[value] : '沿用原始记录', value)));
+    select.value = part.review?.status || '';
+  }
+  $('receiptNote').value = record.note;
+  $('noteTime').textContent = record.noteAt ? '备注更新于 ' + showReceiptTime(record.noteAt) : '';
+  $('receiptFeedback').textContent = '';
+  $('receiptDialog').showModal();
+});
+$('saveReceipt').addEventListener('click', async () => {
+  $('saveReceipt').disabled = true;
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'SAVE_RECEIPT_REVIEW', ...editingReceipt,
+      text: $('textReview').value, image: $('imageReview').value, note: $('receiptNote').value });
+    if (!result?.ok) throw new Error(result?.error || '保存失败，请重试');
+    $('receiptDialog').close();
+    toast('人工核对结果已保存');
+  } catch (error) { $('receiptFeedback').textContent = error.message; }
+  finally { $('saveReceipt').disabled = false; }
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local' || !changes.processed) return;
+  processedRevision++;
+  setProcessed(changes.processed.newValue || {});
+  if (latestReview.length) renderReview(latestReview, true);
+});
 chrome.runtime.onMessage.addListener(message => {
   if (message.type === 'LOG') addLog(message.text, message.level);
   if (message.type === 'PROGRESS') {
@@ -326,12 +385,10 @@ chrome.runtime.onMessage.addListener(message => {
   }
   if (message.type === 'SCREENED') {
     revisions.review++;
-    if (message.processed) processedJobs = message.processed;
     renderReview(message.screened);
     switchTab('work');
   }
   if (message.type === 'DONE') {
-    if (message.processed) processedJobs = message.processed;
     if (latestReview.length) renderReview(latestReview, true);
   }
 });
@@ -361,6 +418,7 @@ async function init() {
     if (data.resumeImage) showImg(data.resumeImage);
     updateGreetingMode();
     const revision = { ...revisions };
+    const receiptSnapshot = processedRevision;
     const state = await chrome.runtime.sendMessage({ type: 'GET_STATE' });
     if (!state?.phase) throw new Error(state?.error || '后台未返回任务状态');
     if (revision.phase === revisions.phase) {
@@ -368,9 +426,11 @@ async function init() {
       if (revision.progress === revisions.progress) showProgress(state.progress);
     }
     if (revision.review === revisions.review) {
-      processedJobs = state.processed || {};
-      if (state.screened?.length) renderReview(state.screened);
+      latestReview = state.screened || [];
     }
+    if (receiptSnapshot === processedRevision) setProcessed(state.processed || {});
+    else setProcessed(processedJobs);
+    if (latestReview.length) renderReview(latestReview, true);
     configLoaded = true; $('saveCfg').disabled = false; updateSummary(); updateControls();
   } catch (error) {
     $('readyText').textContent = '加载失败'; toast('读取配置失败，请重新打开侧栏。'); addLog('读取配置失败：' + error.message, 'error');

@@ -1,10 +1,10 @@
 // 任务状态、配置读取和侧栏消息。页面操作、收集和投递分别由下列脚本处理。
 importScripts('/src/selectors.js', '/src/job-filters.js', '/src/settings.js', '/src/greeting.js',
-  '/src/background-tabs.js', '/src/background-collect.js', '/src/background-deliver.js');
+  '/src/receipts.js', '/src/background-receipts.js', '/src/background-tabs.js', '/src/background-collect.js', '/src/background-deliver.js');
 const { cities, protocol, assertDeliveryTime } = globalThis.JobCopilotPage;
 const settings = globalThis.JobCopilotSettings;
 
-const state = { phase: 'idle', paused: false, aborted: false, progress: null, screened: null, processed: {} };
+const state = { phase: 'idle', paused: false, aborted: false, progress: null, screened: null };
 let activeRun = null;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const randInt = (min, max) => Math.floor(min + Math.random() * (max - min + 1));
@@ -82,8 +82,7 @@ async function previewGreeting(id) {
 
 async function processedJobs() {
   const { processed } = await chrome.storage.local.get('processed');
-  state.processed = { ...processed, ...state.processed };
-  return state.processed;
+  return processed || {};
 }
 
 async function executeBatch(phase, task) {
@@ -125,8 +124,8 @@ async function exclusiveOperation(task) {
 }
 
 async function resetReview() {
+  await receiptWrites;
   await chrome.storage.local.set({ processed: {}, sw_screened: [] });
-  state.processed = {};
   state.screened = [];
   setPhase('idle');
   log('已重置（清空已投记录）', 'warn');
@@ -151,7 +150,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true });
       return;
     case 'CHECK_DELIVERY':
-      return reply(checkBeforeAction(msg.job, sender, msg.expiresAt).then(() => ({ ok: true })), sendResponse);
+      return reply(checkBeforeAction(msg.job, sender, msg.expiresAt, msg.step).then(() => ({ ok: true })), sendResponse);
+    case 'AUTHORIZE_CHAT_PART':
+      return reply(authorizePart(msg.job, sender, msg.expiresAt, msg.part), sendResponse);
+    case 'SAVE_RECEIPT_REVIEW':
+      if (sender.url !== chrome.runtime.getURL('src/sidepanel.html')) {
+        sendResponse({ ok: false, error: '请从侧栏核对记录' });
+        return;
+      }
+      return reply(exclusiveOperation(async () => {
+        const jobs = await reviewedJobs();
+        const job = jobs.find(entry => entry.id === msg.jobId) || { id: msg.jobId };
+        await saveReceiptReview(msg, job);
+        return { ok: true };
+      }), sendResponse);
     case 'PREVIEW_GREETING':
       return reply(previewGreeting(msg.jobId).then(draft => ({ ok: true, draft })), sendResponse);
     case 'INSPECT_REVIEWED_CONTACT':

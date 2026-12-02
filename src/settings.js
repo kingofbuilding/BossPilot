@@ -14,7 +14,7 @@
   }
 
   function sendsImage(cfg) {
-    return cfg.sendResumeImage === undefined ? !!cfg.resumeImage : cfg.sendResumeImage === true;
+    return cfg.sendResumeImage === true;
   }
 
   function greetingError(cfg) {
