@@ -595,7 +595,7 @@
       target = await waitForContact(card, fresh, constraints);
       if (!target) return verificationStatus() || { success: false, error: contactFailure(card, fresh) };
     }
-    const permission = await chrome.runtime.sendMessage({ type: 'CHECK_DELIVERY', job: target.job, expiresAt });
+    const permission = await chrome.runtime.sendMessage({ type: 'CHECK_DELIVERY', step: 'contact', job: target.job, expiresAt });
     if (!permission?.ok) return { success: false, timedOut: !!permission?.timedOut, error: permission?.error || '投递复核未通过' };
     const beforeClick = verificationStatus();
     if (beforeClick) return beforeClick;
@@ -655,7 +655,7 @@
             confirmed = { ...target.job, salary: latestCard.salary, location: latestCard.location,
               distanceText: latestCard.distanceText, employmentType: latestCard.employmentType, tags: latestCard.tags };
           }
-          const continuation = await chrome.runtime.sendMessage({ type: 'CHECK_DELIVERY', job: confirmed, expiresAt });
+          const continuation = await chrome.runtime.sendMessage({ type: 'CHECK_DELIVERY', step: 'continue', job: confirmed, expiresAt });
           if (!continuation?.ok || dialogControl(dialog, continuationLabels) !== go) {
             return { success: false, timedOut: !!continuation?.timedOut, error: continuation?.error || '沟通弹窗按钮已变化' };
           }

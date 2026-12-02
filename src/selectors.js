@@ -73,5 +73,5 @@ async function humanHoverAndPress(el) {
   } catch (_) {}
 }
 
-root.JobCopilotPage = Object.freeze({ selectors, cities, verificationStatus, assertDeliveryTime, sleep, jitter, humanHoverAndPress, protocol: 208 });
+root.JobCopilotPage = Object.freeze({ selectors, cities, verificationStatus, assertDeliveryTime, sleep, jitter, humanHoverAndPress, protocol: 209 });
 })(globalThis);

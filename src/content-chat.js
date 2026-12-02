@@ -1,6 +1,6 @@
-// ===== 聊天页 content script：打开会话 + 先发图片 + 再发招呼语 =====
+// ===== 聊天页 content script：逐项授权并返回网页操作回执 =====
 (function () {
-  const { selectors: SELECTORS, protocol, verificationStatus, assertDeliveryTime, sleep, jitter, humanHoverAndPress } = globalThis.JobCopilotPage;
+  const { selectors: SELECTORS, protocol, verificationStatus, assertDeliveryTime, sleep, jitter } = globalThis.JobCopilotPage;
   if (window.__bossToudiChat === protocol) return;
   window.__bossToudiChat = protocol;
 
@@ -64,33 +64,32 @@
     return null;
   }
 
-  async function verifyTarget(job, expiresAt) {
+  async function verifyTarget(job, expiresAt, part) {
     const blocked = verificationStatus();
     if (blocked) throw new Error(blocked.error);
     const observed = activeTarget(job);
     if (!observed) throw new Error('当前聊天无法核实岗位与公司，已阻止发送');
-    const approval = await chrome.runtime.sendMessage({ type: 'CHECK_DELIVERY', job: observed, expiresAt });
+    const approval = await chrome.runtime.sendMessage({ type: part ? 'AUTHORIZE_CHAT_PART' : 'CHECK_DELIVERY', job: observed, expiresAt, part });
     if (!approval?.ok) throw Object.assign(new Error(approval?.error || '发送前复核未通过'), { timedOut: !!approval?.timedOut });
     const restriction = verificationStatus();
     if (restriction) throw new Error(restriction.error);
     if (!activeTarget(job)) throw new Error('当前聊天已切换，已阻止发送');
     assertDeliveryTime(expiresAt);
+    return approval;
   }
 
-  async function sendImage(image, job, expiresAt) {
-    if (!image) return true;
+  async function sendImage(job, expiresAt) {
+    const approval = await verifyTarget(job, expiresAt, 'image');
+    if (approval.skipped) return { success: true, skipped: true };
     const input = document.querySelector(IMG_SELS);
-    if (!input) return false;
-    const file = dataURLtoFile(image, 'resume.png');
+    if (!input) return { success: false, unattempted: true, error: '未找到图片上传入口' };
     const dt = new DataTransfer();
-    dt.items.add(file);
+    dt.items.add(dataURLtoFile(approval.image, 'resume.png'));
     const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'files').set;
-    await verifyTarget(job, expiresAt);
-    if (!input.isConnected) return false;
+    assertDeliveryTime(expiresAt);
     setter.call(input, dt.files);
     input.dispatchEvent(new Event('change', { bubbles: true }));
-    await sleep(2500);
-    return true;
+    return { success: true };
   }
 
   function inputText(el) { return (el.isContentEditable || el.getAttribute('contenteditable') === 'true') ? (el.textContent || '') : (el.value || ''); }
@@ -104,9 +103,9 @@
 
   async function sendText(greeting, job, expiresAt) {
     const input = await waitVisible(INPUT_SELS, 8000);
-    if (!input) return { ok: false, err: '未找到输入框｜页面候选：' + dumpInputs() };
+    if (!input) return { success: false, unattempted: true, error: '未找到输入框｜页面候选：' + dumpInputs() };
     await verifyTarget(job, expiresAt);
-    if (!input.isConnected || input !== findVisible(INPUT_SELS)) return { ok: false, err: '输入框已变化' };
+    if (!input.isConnected || input !== findVisible(INPUT_SELS)) return { success: false, unattempted: true, error: '输入框已变化' };
     const editable = input.isContentEditable || input.getAttribute('contenteditable') === 'true';
     try { input.focus(); } catch (_) {}
     await sleep(jitter(280, 650));
@@ -121,7 +120,7 @@
     const setter = !editable ? Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set : null;
     for (const chunk of chunks) {
       assertDeliveryTime(expiresAt);
-      if (!input.isConnected) return { ok: false, err: '输入框已变化' };
+      if (!input.isConnected) return { success: false, unattempted: true, error: '输入框已变化' };
       typed += chunk;
       if (editable) {
         input.textContent = typed;
@@ -136,44 +135,28 @@
       await sleep(jitter(40, 85));
     }
     await sleep(jitter(550, 1100));
-    if (!inputText(input).trim()) return { ok: false, err: '文字未填入输入框' };
+    if (!inputText(input).trim()) return { success: false, unattempted: true, error: '文字未填入输入框' };
 
-    const before = document.querySelectorAll(SELECTORS.chat.messageSent).length;
-    await verifyTarget(job, expiresAt);
+    await verifyTarget(job, expiresAt, 'text');
     if (!input.isConnected || input !== findVisible(INPUT_SELS) || inputText(input).trim() !== greeting.trim()) {
-      return { ok: false, err: '招呼语或输入框已变化' };
+      return { success: false, unattempted: true, error: '招呼语或输入框已变化' };
     }
     const btn = findVisible(SEND_SELS);
-    if (btn && !btn.classList.contains('disabled') && !btn.disabled) {
-      await humanHoverAndPress(btn);
-      btn.click();
-    } else pressEnter(input);
-
-    // 验证：输入框被清空 或 新增自己消息气泡 => 成功
-    for (let i = 0; i < 12; i++) {
-      await sleep(300);
-      const cleared = !inputText(input).trim();
-      const after = document.querySelectorAll(SELECTORS.chat.messageSent).length;
-      if (cleared || after > before) return { ok: true };
-    }
-    return { ok: false, err: '发送未确认（输入框未清空、未见新气泡）' };
+    if (btn && !btn.classList.contains('disabled') && !btn.disabled) btn.click();
+    else pressEnter(input);
+    return { success: true };
   }
 
-  async function sendActive(image, greeting, job, expiresAt) {
-    if (!job?.id || !greeting?.trim()) return { success: false, error: '缺少审核岗位或招呼语' };
-    const input = await waitVisible(INPUT_SELS, 6000);
-    if (!input) return { success: false, error: '未找到输入框｜' + dumpInputs() };
+  async function sendPart(part, greeting, job, expiresAt) {
+    if (!job?.id || !['image', 'text'].includes(part) || (part === 'text' && !greeting?.trim())) {
+      return { success: false, error: '缺少审核岗位或发送内容' };
+    }
     for (let attempt = 0; attempt < 16 && !activeTarget(job); attempt++) {
       const restriction = verificationStatus();
       if (restriction) return restriction;
       await sleep(250);
     }
-    await verifyTarget(job, expiresAt);
-    const imgOk = await sendImage(image, job, expiresAt);
-    if (!imgOk) return { success: false, error: '简历图片发送失败，已停止发送' };
-    const tr = await sendText(greeting, job, expiresAt);
-    if (!tr.ok) return { success: false, error: tr.err };
-    return { success: true, imageOk: imgOk };
+    return part === 'image' ? sendImage(job, expiresAt) : sendText(greeting, job, expiresAt);
   }
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -185,10 +168,10 @@
       sendResponse({ protocol });
       return;
     }
-    if (msg.type === 'SEND_ACTIVE') {
+    if (msg.type === 'SEND_CHAT_PART') {
       const restriction = verificationStatus();
       if (restriction) { sendResponse(restriction); return; }
-      sendActive(msg.image, msg.greeting, msg.job, msg.expiresAt).then(result => sendResponse(verificationStatus() || result))
+      sendPart(msg.part, msg.greeting, msg.job, msg.expiresAt).then(result => sendResponse(verificationStatus() || result))
         .catch(error => sendResponse(verificationStatus() || { success: false, error: error.message, timedOut: !!error.timedOut }));
       return true;
     }
